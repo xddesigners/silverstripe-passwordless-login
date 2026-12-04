@@ -20,10 +20,13 @@ use SilverStripe\Forms\Validation\RequiredFieldsValidator;
 use SilverStripe\Forms\TextField;
 use SilverStripe\Core\Validation\ValidationResult;
 use SilverStripe\Security\IdentityStore;
+use SilverStripe\Security\Member;
 use SilverStripe\Security\Security;
+use SilverStripe\View\Requirements;
 use SilverStripe\i18n\i18n;
 use XD\PasswordlessLogin\Model\LoginToken;
 use XD\PasswordlessLogin\Service\OtpService;
+use XD\PasswordlessLogin\Service\PasskeyService;
 use XD\PasswordlessLogin\Support\LoginMessage;
 
 /**
@@ -33,6 +36,7 @@ use XD\PasswordlessLogin\Support\LoginMessage;
  *  verify()  step 2 (code): enter the code → logged in
  *  link()    link landing (GET): validates the token, then sends the visitor on to…
  *  confirm() …a POST confirm page (defeats e-mail link prefetch) → logged in
+ *  passkey   passkey sign-in, setup and management (see PasskeyHandler)
  *
  * All rendering goes through Security's login page; transitions use redirects +
  * session messages so nothing reveals whether an address exists. Only the link
@@ -40,15 +44,29 @@ use XD\PasswordlessLogin\Support\LoginMessage;
  */
 class PasswordlessLoginHandler extends RequestHandler
 {
+    /** The module's stylesheet (code step, passkey parts). Block it to style everything in the theme. */
+    public const CSS = 'xddesigners/silverstripe-passwordless-login:client/css/passwordless-login.css';
+
+    /** One box per digit for the login code (see $code_boxes). */
+    public const CODE_BOXES_JS = 'xddesigners/silverstripe-passwordless-login:client/js/code-boxes.js';
+
+    /**
+     * Show the login code as separate boxes, one per digit, that the whole code can be pasted into at once.
+     * Off by default: sites that already add their own boxes would otherwise get two sets.
+     */
+    private static bool $code_boxes = false;
+
     private const S_EMAIL = 'PasswordlessLogin.Email';
     private const S_BACKURL = 'PasswordlessLogin.BackURL';
     private const S_LINK_ID = 'PasswordlessLogin.PendingLinkTokenID';
     private const S_NOTICE = 'PasswordlessLogin.VerifyNotice';
+    private const S_REVERIFY = 'PasswordlessLogin.Reverify';
 
     private static $url_handlers = [
         'verify' => 'verify',
         'link' => 'linklogin',
         'confirm' => 'confirm',
+        'passkey' => 'passkey',
         '' => 'login',
     ];
 
@@ -60,6 +78,7 @@ class PasswordlessLoginHandler extends RequestHandler
         'RequestForm',
         'VerifyForm',
         'ConfirmForm',
+        'passkey',
     ];
 
     protected $link;
@@ -83,6 +102,11 @@ class PasswordlessLoginHandler extends RequestHandler
     private function service(): OtpService
     {
         return OtpService::singleton();
+    }
+
+    private function passkeys(): PasskeyService
+    {
+        return PasskeyService::singleton();
     }
 
     // ------------------------------------------------------- external entry
@@ -124,6 +148,21 @@ class PasswordlessLoginHandler extends RequestHandler
      */
     public static function verifyLink(): string
     {
+        return Controller::join_links(static::authenticatorLink(), 'verify');
+    }
+
+    /**
+     * URL of the member's passkeys page: <login url>/<name of the passwordless authenticator>/passkey.
+     * In templates: $PasskeysLink (empty when it does not apply, see PasskeyTemplateGlobals).
+     */
+    public static function passkeysLink(): string
+    {
+        return Controller::join_links(static::authenticatorLink(), 'passkey');
+    }
+
+    /** <login url>/<name under which the passwordless authenticator is registered>. */
+    private static function authenticatorLink(): string
+    {
         $name = 'passwordless';
         foreach (Security::singleton()->getAuthenticators() as $authName => $authenticator) {
             if ($authenticator instanceof PasswordlessAuthenticator) {
@@ -131,7 +170,7 @@ class PasswordlessLoginHandler extends RequestHandler
                 break;
             }
         }
-        return Controller::join_links(Security::login_url(), $name, 'verify');
+        return Controller::join_links(Security::login_url(), $name);
     }
 
     // ---------------------------------------------------------------- step 1
@@ -157,6 +196,10 @@ class PasswordlessLoginHandler extends RequestHandler
             $emailField = TextField::create('Email', _t(__CLASS__ . '.Email', 'E-mail address'))
         );
         $emailField->setAttribute('type', 'email')->setAttribute('autocomplete', 'email');
+        if ($this->passkeys()->isEnabled()) {
+            // Lets the browser offer saved passkeys right in the e-mail field (conditional UI).
+            $emailField->setAttribute('autocomplete', 'username webauthn');
+        }
 
         $methods = $this->service()->enabledMethods();
         if (count($methods) > 1) {
@@ -175,8 +218,14 @@ class PasswordlessLoginHandler extends RequestHandler
         $actions = FieldList::create(
             FormAction::create('doRequest', _t(__CLASS__ . '.Send', 'Continue'))
         );
+        if ($passkey = PasskeyHandler::loginWidget($this->Link('passkey'))) {
+            $actions->push(LiteralField::create('PasskeyLogin', $passkey));
+        }
 
         $form = Form::create($this, 'RequestForm', $fields, $actions, RequiredFieldsValidator::create('Email'));
+        // Security labels each form by this name when the login page offers more than one way in
+        // (e.g. next to the password login). A plain Form has none, which left an empty tab and heading.
+        $form->setDynamicData('AuthenticatorName', _t(__CLASS__ . '.AuthenticatorName', 'Without a password'));
         $this->extend('updateRequestForm', $form);
         return $form;
     }
@@ -236,20 +285,30 @@ class PasswordlessLoginHandler extends RequestHandler
         );
         $code->setAttribute('autocomplete', 'one-time-code')
             ->setAttribute('inputmode', 'numeric');
+        if (static::config()->get('code_boxes')) {
+            // One box per digit (client/js/code-boxes.js); the field itself stays, as the fallback without JavaScript.
+            $length = max(1, (int) OtpService::config()->get('code_length'));
+            $code->setAttribute('data-code-boxes', $length)
+                ->setAttribute('data-code-boxes-label', _t(__CLASS__ . '.CodeBox', 'Digit {n} of {total}'))
+                ->setAttribute('maxlength', $length);
+            Requirements::javascript(self::CODE_BOXES_JS, ['defer' => true]);
+        }
 
         $actions = FieldList::create(
             FormAction::create('doVerify', _t(__CLASS__ . '.SignIn', 'Sign in')),
             // Exempt from validation so it works without a code entered.
             // formnovalidate also skips any client-side (HTML5/Bootstrap)
             // validation on the empty code field when this button is used.
-            // Rendered as a subtle text/link-style button (see extra classes).
+            // Shown as a text link (theme, or the module stylesheet on the standard login page).
+            // It stays after Sign in in the HTML, so the Enter key signs in.
             FormAction::create('doResend', _t(__CLASS__ . '.Resend', 'Send a new code'))
                 ->setValidationExempt(true)
                 ->setAttribute('formnovalidate', 'formnovalidate')
-                ->addExtraClass('btn btn-link passwordless-login__resend')
+                ->addExtraClass('btn btn-link passwordless-login__link passwordless-login__resend')
         );
 
         $form = Form::create($this, 'VerifyForm', $fields, $actions, RequiredFieldsValidator::create('Code'));
+        Requirements::css(self::CSS);
 
         // Let the host project augment the form (e.g. add an organisation-specific
         // "no e-mail? contact us" notice, extra fields, icons).
@@ -296,8 +355,7 @@ class PasswordlessLoginHandler extends RequestHandler
         }
 
         $request->getSession()->clear(self::S_EMAIL);
-        $this->performLogin($member);
-        return $this->redirectAfterLogin();
+        return $this->completeLogin($member);
     }
 
     // -------------------------------------------------- verify-step notices
@@ -444,8 +502,7 @@ class PasswordlessLoginHandler extends RequestHandler
 
         $this->service()->consume($row);
         $request->getSession()->clear(self::S_LINK_ID);
-        $this->performLogin($member);
-        return $this->redirectAfterLogin();
+        return $this->completeLogin($member);
     }
 
     private function pendingLinkToken(): ?LoginToken
@@ -458,14 +515,54 @@ class PasswordlessLoginHandler extends RequestHandler
         return ($row && $row->Type === LoginToken::TYPE_LINK && $row->isUsable()) ? $row : null;
     }
 
-    // ----------------------------------------------------------------- util
+    // ------------------------------------------------------------- passkeys
 
-    private function performLogin($member): void
+    /**
+     * Passkey sign-in, setup and management. The nested handler runs here instead of
+     * being returned: RequestHandler wraps a returned handler's array result
+     * (customise_array_return_value), and Security then can't render it as a page.
+     */
+    public function passkey(HTTPRequest $request)
     {
-        Injector::inst()->get(IdentityStore::class)->logIn($member, false, $this->getRequest());
+        return PasskeyHandler::create($this->Link('passkey'), $this)->handleRequest($request);
     }
 
-    private function redirectAfterLogin()
+    /**
+     * Confirm who is adding a passkey with a fresh e-mail login: requests a code
+     * (or, with codes off, a link) for the logged-in member and returns where to
+     * send them. After that login they return to $backURL without the passkey offer.
+     */
+    public function startReverify(Member $member, string $backURL): string
+    {
+        $request = $this->getRequest();
+        $request->getSession()->set(self::S_REVERIFY, true);
+        $notice = _t(__CLASS__ . '.ReverifyNotice', 'To add a passkey, first enter the code we have just e-mailed you.');
+
+        if ($this->service()->isMethodEnabled(LoginMessage::TYPE_CODE)) {
+            return static::startCodeLogin($request, (string) $member->Email, $backURL, $notice);
+        }
+
+        $request->getSession()->set(self::S_BACKURL, $backURL);
+        $this->service()->requestLink((string) $member->Email, $request);
+        $this->message(
+            _t(__CLASS__ . '.LinkSent', 'If your address is known, a login link has been sent. Check your e-mail.'),
+            ValidationResult::TYPE_GOOD
+        );
+        return $this->Link();
+    }
+
+    /** Log a member in after a verified code, link or passkey (also marks the login as fresh). */
+    public function logInMember(Member $member): void
+    {
+        Injector::inst()->get(IdentityStore::class)->logIn($member, false, $this->getRequest());
+        $this->passkeys()->markFreshLogin($member, $this->getRequest());
+    }
+
+    /**
+     * Where to go after login: the remembered local BackURL (used once), else the
+     * default login destination.
+     */
+    public function takeAfterLoginURL(): string
     {
         $session = $this->getRequest()->getSession();
         $back = (string) $session->get(self::S_BACKURL);
@@ -473,10 +570,31 @@ class PasswordlessLoginHandler extends RequestHandler
 
         // Only ever redirect to a local URL (anti open-redirect).
         if ($back && Director::is_site_url($back)) {
-            return $this->redirect($back);
+            return $back;
         }
-        $dest = Security::config()->get('default_login_dest') ?: '/';
-        return $this->redirect($dest);
+        return Security::config()->get('default_login_dest') ?: '/';
+    }
+
+    // ----------------------------------------------------------------- util
+
+    /** After an e-mail code/link login: offer a passkey for this device, or go on. */
+    private function completeLogin(Member $member): HTTPResponse
+    {
+        $this->logInMember($member);
+
+        $session = $this->getRequest()->getSession();
+        $reverify = (bool) $session->get(self::S_REVERIFY);
+        $session->clear(self::S_REVERIFY);
+
+        if (!$reverify && $this->passkeys()->shouldOffer($member) && $this->passkeys()->isEligible($member)) {
+            return $this->redirect($this->Link('passkey/setup'));
+        }
+        return $this->redirectAfterLogin();
+    }
+
+    private function redirectAfterLogin()
+    {
+        return $this->redirect($this->takeAfterLoginURL());
     }
 
     private function message(string $text, string $type): void

@@ -3,7 +3,7 @@
     "description": "Passwordless primary login for Silverstripe CMS using single-use one-time codes or login links delivered by e-mail. No passwords; delivery is pluggable (implement OtpDeliveryChannel to add e.g. SMS).",
     "type": "silverstripe-vendormodule",
     "license": "BSD-3-Clause",
-    "keywords": ["silverstripe", "authentication", "passwordless", "otp", "login", "security"],
+    "keywords": ["silverstripe", "authentication", "passwordless", "otp", "login", "security", "passkey", "webauthn"],
     "authors": [
         {
             "name": "XD designers",
@@ -11,7 +11,8 @@
         }
     ],
     "require": {
-        "silverstripe/framework": "^6"
+        "silverstripe/framework": "^6",
+        "web-auth/webauthn-lib": "^5.3"
     },
     "require-dev": {
         "phpunit/phpunit": "^11.3"
@@ -26,6 +27,10 @@
     "extra": {
         "branch-alias": {
             "dev-main": "1.x-dev"
-        }
+        },
+        "expose": [
+            "client/css",
+            "client/js"
+        ]
     }
 }
