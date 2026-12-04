@@ -3,12 +3,17 @@
 namespace XD\PasswordlessLogin\Service;
 
 use Psr\Log\LoggerInterface;
+use SilverStripe\Control\Controller;
 use SilverStripe\Control\Director;
 use SilverStripe\Control\HTTPRequest;
+use SilverStripe\Control\Middleware\AllowedHostsMiddleware;
 use SilverStripe\Core\Cache\CacheFactory;
 use SilverStripe\Core\Config\Configurable;
+use SilverStripe\Core\Environment;
 use SilverStripe\Core\Injector\Injectable;
 use SilverStripe\Core\Injector\Injector;
+use SilverStripe\ORM\DataObject;
+use SilverStripe\ORM\DB;
 use SilverStripe\ORM\FieldType\DBDatetime;
 use SilverStripe\Security\Member;
 use Throwable;
@@ -23,7 +28,8 @@ use XD\PasswordlessLogin\Support\LoginMessage;
  *
  * Security properties (both methods):
  *  - CSPRNG secrets; stored only as password_hash(); constant-time verification.
- *  - Single active token per e-mail: a new request invalidates older ones.
+ *  - One active code per e-mail and browser session (a new request replaces that
+ *    browser's earlier code, not another browser's); one active link per e-mail.
  *  - Short TTL, per-e-mail cooldown, per-IP rate limiting.
  *  - Enumeration-hardened: request*() returns nothing and burns a bcrypt on the
  *    deny path, so an unknown address is not distinguishable by result or timing
@@ -31,10 +37,13 @@ use XD\PasswordlessLogin\Support\LoginMessage;
  *  - The plaintext secret never touches storage, and (for links) never the DB —
  *    the URL uses a selector/verifier split.
  *
- * Codes additionally bind to the requesting browser session and cap attempts.
+ * Codes additionally bind to the requesting browser session and cap attempts, per
+ * code (max_attempts, counted atomically) and per address over time
+ * (max_failed_attempts): wrong codes in a row pause code login for that address.
  * Links use a high-entropy verifier (brute-force infeasible) and are meant to be
  * confirmed via a POST on a landing page (defeats e-mail link prefetching) — the
- * controller consumes the token there.
+ * controller consumes the token there. Links are only built from a trusted base
+ * URL, never from the request's Host header.
  */
 class OtpService
 {
@@ -53,6 +62,27 @@ class OtpService
     private static bool $bind_to_session = true;
     private static string $link_path = 'passwordless-login/link';
 
+    /**
+     * Wrong codes in a row (since the last successful code login, within the window) after which code
+     * login pauses for that address: no new codes, none accepted. 0 = off. Bounds slow guessing spread
+     * over many codes and IP addresses; links and passkeys keep working.
+     */
+    private static int $max_failed_attempts = 20;
+    private static int $failed_attempts_window_seconds = 3600;
+
+    /**
+     * Base URL for login links, e.g. 'https://www.example.com'. Null = Director.alternate_base_url, else
+     * SS_BASE_URL, else the request's host only when SS_ALLOWED_HOSTS protects it. Without any of these
+     * the link method is off: a link built from an attacker's Host header would send the token to them.
+     */
+    private static ?string $link_base_url = null;
+
+    /**
+     * Send the e-mail after the response has gone out (PHP-FPM), so the time it takes to send does not
+     * reveal whether an address exists. Falls back to sending straight away elsewhere.
+     */
+    private static bool $deliver_after_response = true;
+
     private const SESSION_KEY = 'PasswordlessLogin.SessionToken';
 
     public function isMethodEnabled(string $method): bool
@@ -61,9 +91,31 @@ class OtpService
             return (bool) $this->config()->get('enable_code');
         }
         if ($method === LoginMessage::TYPE_LINK) {
-            return (bool) $this->config()->get('enable_link');
+            return (bool) $this->config()->get('enable_link') && $this->linkBaseURL() !== null;
         }
         return false;
+    }
+
+    /**
+     * The trusted base URL login links are built from, or null when there is none (see $link_base_url).
+     */
+    public function linkBaseURL(): ?string
+    {
+        foreach ([
+            (string) $this->config()->get('link_base_url'),
+            (string) Injector::inst()->convertServiceProperty(Director::config()->get('alternate_base_url')),
+            (string) Environment::getEnv('SS_BASE_URL'),
+        ] as $base) {
+            if (preg_match('#^https?://[^/?\#]+#i', $base)) {
+                return $base;
+            }
+        }
+        $allowed = (array) Injector::inst()->get(AllowedHostsMiddleware::class)->getAllowedHosts();
+        if ($allowed && !in_array('*', $allowed, true)) {
+            // The middleware has already rejected requests for any other host.
+            return Director::absoluteBaseURL();
+        }
+        return null;
     }
 
     /** The enabled methods, in display order. */
@@ -88,12 +140,26 @@ class OtpService
         if (!$this->isMethodEnabled(LoginMessage::TYPE_CODE)) {
             return;
         }
-        [$member, $memberEmail] = $this->beginRequest($email, $request);
+        [$member, $memberEmail] = $this->beginRequest($email, $request, LoginToken::TYPE_CODE);
         if (!$member) {
             return;
         }
 
-        $this->invalidateActiveFor($memberEmail, LoginToken::TYPE_CODE);
+        if ($this->config()->get('bind_to_session')) {
+            // Replace only this browser's earlier code. A request from another browser (e.g. someone else
+            // typing this address) must not kill a code the member is about to enter.
+            $previous = (string) $request->getSession()->get(self::SESSION_KEY);
+            foreach (LoginToken::get()->filter([
+                'Email' => $memberEmail,
+                'Type' => LoginToken::TYPE_CODE,
+                'ConsumedAt' => null,
+                'SessionToken' => $previous !== '' ? $previous : '-',
+            ]) as $old) {
+                $this->consume($old);
+            }
+        } else {
+            $this->invalidateActiveFor($memberEmail, LoginToken::TYPE_CODE);
+        }
 
         $code = $this->generateCode();
         $sessionToken = bin2hex(random_bytes(32));
@@ -126,8 +192,13 @@ class OtpService
         if (!$this->isMethodEnabled(LoginMessage::TYPE_LINK)) {
             return;
         }
-        [$member, $memberEmail] = $this->beginRequest($email, $request);
+        [$member, $memberEmail] = $this->beginRequest($email, $request, LoginToken::TYPE_LINK);
         if (!$member) {
+            return;
+        }
+        $base = $this->linkBaseURL();
+        if ($base === null) {
+            $this->logger()?->error('passwordless: no trusted base URL for login links; set SS_BASE_URL or SS_ALLOWED_HOSTS');
             return;
         }
 
@@ -148,7 +219,7 @@ class OtpService
         $token->write();
 
         $path = ltrim((string) $this->config()->get('link_path'), '/');
-        $url = Director::absoluteURL($path) . '?token=' . urlencode($selector . '.' . $verifier);
+        $url = Controller::join_links($base, $path) . '?token=' . urlencode($selector . '.' . $verifier);
         $ttlMinutes = (int) ceil(((int) $this->config()->get('link_ttl_seconds')) / 60);
         $this->deliver($member, LoginMessage::link($url, $ttlMinutes), $request);
     }
@@ -161,51 +232,74 @@ class OtpService
     {
         $email = $this->normaliseEmail($email);
         $code = trim($code);
-        if ($email === '' || $code === '') {
-            return null;
-        }
 
-        $token = LoginToken::get()
-            ->filter(['Type' => LoginToken::TYPE_CODE, 'Email' => $email, 'ConsumedAt' => null])
-            ->sort('ID DESC')
-            ->first();
-        if (!$token || $token->isExpired()) {
-            return null;
-        }
-
+        $filter = ['Type' => LoginToken::TYPE_CODE, 'Email' => $email, 'ConsumedAt' => null];
+        $sessionToken = (string) $request->getSession()->get(self::SESSION_KEY);
         if ($this->config()->get('bind_to_session')) {
-            $sessionToken = (string) $request->getSession()->get(self::SESSION_KEY);
-            if ($sessionToken === '' || !hash_equals((string) $token->SessionToken, $sessionToken)) {
-                return null;
-            }
+            // This browser's own code (each browser that asked has its own).
+            $filter['SessionToken'] = $sessionToken !== '' ? $sessionToken : '-';
+        }
+        $token = $email === '' ? null : LoginToken::get()->filter($filter)->sort('ID DESC')->first();
+        $sessionOk = true;
+        if ($token && $this->config()->get('bind_to_session')) {
+            $sessionOk = $sessionToken !== '' && hash_equals((string) $token->SessionToken, $sessionToken);
+        }
+        // Every refusal costs one hash check, like a real one: the response time does not tell
+        // whether this address has a pending code.
+        if ($code === '' || !$token || $token->isExpired() || !$sessionOk || $this->isCodeLoginPaused($email)) {
+            $this->burnHash();
+            return null;
+        }
+
+        // Count the attempt before checking it, in one statement: parallel guesses cannot get past max_attempts.
+        $max = max(1, (int) $this->config()->get('max_attempts'));
+        if (!$this->reserveAttempt($token, $max)) {
+            $this->burnHash();
+            $this->consumeOnce($token, false);
+            return null;
         }
 
         if (!password_verify($code, (string) $token->SecretHash)) {
-            $token->Attempts = (int) $token->Attempts + 1;
-            $token->write();
-            if ((int) $token->Attempts >= (int) $this->config()->get('max_attempts')) {
-                $this->consume($token);
+            if ($this->attemptsOf($token) >= $max) {
+                $this->consumeOnce($token, false);
             }
             $this->logger()?->notice('passwordless: bad code', ['member' => $token->MemberID, 'ip' => $this->ip($request)]);
             return null;
         }
 
-        $member = $token->Member();
-        $this->consume($token);
+        // Single use: of parallel requests with the right code, only one gets through.
+        if (!$this->consumeOnce($token, true)) {
+            return null;
+        }
         if ($this->config()->get('bind_to_session')) {
             $request->getSession()->clear(self::SESSION_KEY);
         }
 
-        // The member may have been deleted after the code was issued; a has_one
-        // returns an empty (ID 0) Member, not null — reject that.
-        if (!$member || !$member->exists()) {
-            $this->logger()?->warning('passwordless: token member missing', ['member' => $token->MemberID]);
+        // The member may have been deleted after the code was issued (a has_one then
+        // returns an empty Member), or may no longer be allowed in.
+        $member = $token->Member();
+        if (!$member || !$member->exists() || !$this->mayLogIn($member)) {
+            $this->logger()?->warning('passwordless: code for a member who may not sign in', ['member' => $token->MemberID]);
             return null;
         }
 
         $this->logger()?->info('passwordless: code login ok', ['member' => $member->ID, 'ip' => $this->ip($request)]);
 
         return $member;
+    }
+
+    /**
+     * Whether this member may sign in without a password right now: the project's resolver still
+     * returns them for their address, and Silverstripe allows the login (not locked out, no extension
+     * against it). Checked again at the moment of login, not only when the code or link was sent.
+     */
+    public function mayLogIn(Member $member): bool
+    {
+        if (!$member->exists() || !$member->Email || !$member->validateCanLogin()->isValid()) {
+            return false;
+        }
+        $resolved = Injector::inst()->get(OtpMemberResolver::class)->memberForEmail($this->normaliseEmail((string) $member->Email));
+        return $resolved && (int) $resolved->ID === (int) $member->ID;
     }
 
     /**
@@ -242,6 +336,25 @@ class OtpService
         $token->write();
     }
 
+    /**
+     * Mark a token used in one statement, only if nobody did yet. Returns whether this call did it, so
+     * a code or link logs in at most once even with parallel requests. $verified: a successful login.
+     */
+    public function consumeOnce(LoginToken $token, bool $verified): bool
+    {
+        $now = DBDatetime::now()->getValue();
+        DB::prepared_query(
+            'UPDATE "' . $this->tokenTable() . '" SET "ConsumedAt" = ?, "VerifiedAt" = ? WHERE "ID" = ? AND "ConsumedAt" IS NULL',
+            [$now, $verified ? $now : null, (int) $token->ID]
+        );
+        $done = DB::affected_rows() === 1;
+        if ($done) {
+            $token->ConsumedAt = $now;
+            $token->VerifiedAt = $verified ? $now : null;
+        }
+        return $done;
+    }
+
     /** Delete consumed/expired tokens. Call from a scheduled cleanup task. */
     public function purgeStale(): int
     {
@@ -259,46 +372,81 @@ class OtpService
     }
 
     /**
-     * Shared front half of a request: rate-limit, resolve the member, cooldown
-     * and channel checks. Returns [Member, normalisedEmail] or [null, ''].
+     * Shared front half of a request: rate-limit, resolve the member, cooldown, pause
+     * and channel checks. Returns [Member, normalisedEmail] or [null, '']. Every refusal
+     * costs one hash, like issuing a secret does, so the response time does not reveal
+     * whether the address exists.
      */
-    private function beginRequest(string $email, HTTPRequest $request): array
+    private function beginRequest(string $email, HTTPRequest $request, string $type): array
     {
         $email = $this->normaliseEmail($email);
         if ($email === '' || !$this->passesIpRateLimit($request)) {
+            $this->burnHash();
             return [null, ''];
         }
 
         $member = Injector::inst()->get(OtpMemberResolver::class)->memberForEmail($email);
         if (!$member || !$member->Email) {
-            // Equalise the dominant (bcrypt) cost so an unknown address does not
-            // return measurably faster than a known one (enumeration hardening).
             $this->burnHash();
             return [null, ''];
         }
         $memberEmail = $this->normaliseEmail($member->Email);
 
-        if (!$this->passesEmailCooldown($memberEmail)) {
-            return [null, ''];
+        $paused = $type === LoginToken::TYPE_CODE && $this->isCodeLoginPaused($memberEmail);
+        if ($paused) {
+            $this->logger()?->warning('passwordless: code login paused after repeated wrong codes', ['member' => $member->ID]);
         }
-        if (!Injector::inst()->get(OtpDeliveryChannel::class)->canDeliver($member)) {
+        if ($paused
+            || !$this->passesEmailCooldown($memberEmail)
+            || !Injector::inst()->get(OtpDeliveryChannel::class)->canDeliver($member)
+        ) {
+            $this->burnHash();
             return [null, ''];
         }
         return [$member, $memberEmail];
     }
 
+    /**
+     * Whether code login is paused for this address: max_failed_attempts wrong codes in a row,
+     * counted since its last successful code login within the window.
+     */
+    public function isCodeLoginPaused(string $email): bool
+    {
+        $max = (int) $this->config()->get('max_failed_attempts');
+        if ($max <= 0) {
+            return false;
+        }
+        $email = $this->normaliseEmail($email);
+        $since = date('Y-m-d H:i:s', DBDatetime::now()->getTimestamp() - max(60, (int) $this->config()->get('failed_attempts_window_seconds')));
+        $codes = LoginToken::get()->filter(['Email' => $email, 'Type' => LoginToken::TYPE_CODE, 'Created:GreaterThan' => $since]);
+        $lastSuccess = (int) $codes->filter('VerifiedAt:not', null)->max('ID');
+        return (int) $codes->filter('ID:GreaterThan', $lastSuccess)->sum('Attempts') >= $max;
+    }
+
     private function deliver(Member $member, LoginMessage $message, HTTPRequest $request): void
     {
-        try {
-            Injector::inst()->get(OtpDeliveryChannel::class)->deliver($member, $message);
-            $this->logger()?->info('passwordless: message sent', [
-                'member' => $member->ID,
-                'type' => $message->type,
-                'ip' => $this->ip($request),
-            ]);
-        } catch (Throwable $e) {
-            $this->logger()?->error('passwordless: delivery failed', ['error' => $e->getMessage()]);
+        $ip = $this->ip($request);
+        $send = function () use ($member, $message, $ip): void {
+            try {
+                Injector::inst()->get(OtpDeliveryChannel::class)->deliver($member, $message);
+                $this->logger()?->info('passwordless: message sent', [
+                    'member' => $member->ID,
+                    'type' => $message->type,
+                    'ip' => $ip,
+                ]);
+            } catch (Throwable $e) {
+                $this->logger()?->error('passwordless: delivery failed', ['error' => $e->getMessage()]);
+            }
+        };
+
+        if ($this->config()->get('deliver_after_response') && function_exists('fastcgi_finish_request') && !Director::is_cli()) {
+            register_shutdown_function(function () use ($send): void {
+                fastcgi_finish_request();
+                $send();
+            });
+            return;
         }
+        $send();
     }
 
     private function generateCode(): string
@@ -347,13 +495,51 @@ class OtpService
         // extends an existing window's expiry. (PSR-16 has no atomic increment,
         // so under heavy parallelism this is best-effort defence-in-depth.)
         $bucket = intdiv(DBDatetime::now()->getTimestamp(), $window);
-        $key = 'ip_' . hash('sha256', $this->ip($request)) . '_' . $bucket;
+        $key = 'ip_' . hash('sha256', $this->rateLimitAddress($this->ip($request))) . '_' . $bucket;
         $count = (int) ($cache->get($key) ?? 0);
         if ($count >= $max) {
             return false;
         }
         $cache->set($key, $count + 1, $window);
         return true;
+    }
+
+    /**
+     * The address the IP limit counts: IPv6 per /64 network, because one connection usually owns a whole
+     * /64 and could otherwise use a fresh address for every request. IPv4 (also IPv4-mapped) as is.
+     */
+    private function rateLimitAddress(string $ip): string
+    {
+        $bin = @inet_pton($ip);
+        if ($bin === false || strlen($bin) !== 16) {
+            return $ip;
+        }
+        if (str_starts_with($bin, str_repeat("\0", 10) . "\xff\xff")) {
+            return (string) inet_ntop(substr($bin, 12));
+        }
+        return inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+
+    private function reserveAttempt(LoginToken $token, int $max): bool
+    {
+        DB::prepared_query(
+            'UPDATE "' . $this->tokenTable() . '" SET "Attempts" = "Attempts" + 1 WHERE "ID" = ? AND "ConsumedAt" IS NULL AND "Attempts" < ?',
+            [(int) $token->ID, $max]
+        );
+        return DB::affected_rows() === 1;
+    }
+
+    private function attemptsOf(LoginToken $token): int
+    {
+        return (int) DB::prepared_query(
+            'SELECT "Attempts" FROM "' . $this->tokenTable() . '" WHERE "ID" = ?',
+            [(int) $token->ID]
+        )->value();
+    }
+
+    private function tokenTable(): string
+    {
+        return DataObject::getSchema()->tableName(LoginToken::class);
     }
 
     private function expiryFrom(int $ttlSeconds): string

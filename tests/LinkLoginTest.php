@@ -68,6 +68,14 @@ class LinkLoginTest extends FunctionalTest
         $this->assertStringEndsWith('/Security/login/passwordless', $this->landingTarget($link), 'single use');
     }
 
+    public function testConfirmPageNamesTheAccount(): void
+    {
+        $link = $this->link();
+        $this->get($this->landingTarget($link));
+        $body = (string) $this->get('Security/login/passwordless/confirm')->getBody();
+        $this->assertMatchesRegularExpression('/You are signing in as [^<]+@example\.test\./', $body);
+    }
+
     public function testInvalidLinkGoesToTheLoginFormWithAMessage(): void
     {
         foreach ([$this->link(-60), 'Security/login/passwordless/link?token=no.good'] as $link) {

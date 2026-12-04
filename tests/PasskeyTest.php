@@ -86,6 +86,26 @@ class PasskeyTest extends FunctionalTest
         $this->assertSame(1, json_decode($passkey->Record, true)['counter']);
     }
 
+    public function testSignInNeverSendsTheBrowserOffSite(): void
+    {
+        $this->logInFresh($this->member());
+        $this->register();
+
+        // "/<tab>/evil.com" passes Director::is_site_url(), and a browser reads it as "//evil.com".
+        foreach (["/\t/evil.example", "/\n/evil.example", '/\\evil.example'] as $back) {
+            $this->signOut();
+            $this->session()->set('PasswordlessLogin.BackURL', $back);
+            $redirect = json_decode((string) $this->signIn()->getBody(), true)['redirect'];
+            $this->assertStringStartsWith(Director::absoluteBaseURL(), $redirect);
+            $this->assertStringNotContainsString('evil.example', $redirect);
+        }
+
+        $this->signOut();
+        $this->session()->set('PasswordlessLogin.BackURL', '/members/area');
+        $redirect = json_decode((string) $this->signIn()->getBody(), true)['redirect'];
+        $this->assertSame(Director::absoluteURL('/members/area'), $redirect, 'a page of this site is kept');
+    }
+
     public function testChallengeIsSingleUse(): void
     {
         $this->logInFresh($this->member());

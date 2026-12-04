@@ -18,6 +18,7 @@ es:
     Resend: "Enviar un código nuevo"
     ResendSent: "Si conocemos su dirección, se ha enviado un código nuevo. Revise su correo electrónico."
     ConfirmSignIn: "Confirmar inicio de sesión"
+    ConfirmAs: "Va a iniciar sesión como {email}."
     LinkContinue: "Continuar"
     LinkSent: "Si conocemos su dirección, se ha enviado un enlace de inicio de sesión. Revise su correo electrónico."
     BadCode: "Ese código no es válido o ha caducado. Inténtelo de nuevo."

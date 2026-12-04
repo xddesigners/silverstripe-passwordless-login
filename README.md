@@ -352,27 +352,76 @@ and set `Email.admin_email`: without it Silverstripe sends from
 
 ## Security
 
-Designed against the OWASP Authentication guidance:
+Designed against the OWASP Authentication guidance and NIST SP 800-63B:
 
-- Codes generated with a CSPRNG (`random_int`); **stored only as `password_hash()`**,
-  never in plaintext. Verification is constant-time (`password_verify` / `hash_equals`).
-- **Single use**: a new request invalidates prior codes; a code is burned once used.
-- **Short TTL** (default 10 min) and **capped attempts** (default 5, then invalidated).
-- **Rate limiting**: per-e-mail cooldown and per-IP request cap.
-- **Enumeration-hardened**: neutral responses, per-IP/per-e-mail rate limiting,
-  and constant-work hashing on the deny path so a request does not reveal — by
-  result or by timing — whether an address is a member. (E-mail send latency is
-  the residual signal; rate limiting bounds its exploitability.)
-- **Session binding** (default on): a code only verifies in the browser session
-  that requested it — an intercepted code is useless elsewhere.
-- The plaintext code never appears in URLs, storage or logs. Audit events are
-  logged without the code.
-- Forms carry CSRF protection; the session is regenerated on login (anti-fixation).
-- **Serve over HTTPS** with secure cookies (Silverstripe 6 defaults to this).
+- **Codes** are generated with a CSPRNG (`random_int`), **stored only as `password_hash()`**
+  and checked in constant time.
+- **Single use**: a new request replaces that browser's previous code (not a code
+  another browser asked for, so nobody can kill the code a member is about to type);
+  a code or link signs in at most once, also when the same one is submitted in
+  parallel (one atomic update).
+- **Short lifetime** (10 minutes) and **at most 5 tries per code**, counted in the
+  database before each check, so parallel guesses cannot get past the limit.
+- **Guessing budget per address**: after `max_failed_attempts` (20) wrong codes in a
+  row within `failed_attempts_window_seconds` (an hour; a successful code login resets
+  it), code login pauses for that address. That caps guessing at 20 tries an hour,
+  however many IP addresses or browsers an attacker uses, and every try costs them an
+  e-mail to the member, which shows. Links and passkeys keep working meanwhile. A longer
+  window is stricter against guessing but lets an attacker pause someone's code login
+  for longer; for high-value accounts also consider `code_length: 8`.
+- **Rate limiting**: a cooldown per address and a cap per IP address (IPv6 counted
+  per /64 network, so one connection cannot use a fresh address for every request).
+- **No account enumeration**: the same responses whether an address exists or not,
+  and every path costs the same hash work, both when asking for a code and when
+  entering one. Under PHP-FPM the e-mail is sent after the response has gone out
+  (`deliver_after_response`), so its sending time does not give it away either.
+- **Session binding** (default on): a code only works in the browser session that
+  asked for it; an intercepted code is useless elsewhere.
+- **Login links** use a selector/verifier token (only the verifier's hash is stored)
+  and a confirm step (a POST) against e-mail link scanners. The confirm page names
+  the account, so someone tricked into opening another person's link sees whose
+  account it is. **Links are never built from the request's Host header**: only from
+  `link_base_url`, `Director.alternate_base_url`, `SS_BASE_URL`, or the request host
+  when `SS_ALLOWED_HOSTS` guards it. Without one of these the link option is off,
+  because an attacker could otherwise get a link pointing to their own domain e-mailed
+  to a member.
+- **Checked again at the moment of login**: the resolver must still return the member
+  and Silverstripe must allow the login (`validateCanLogin()`: not locked out, no
+  extension against it), for codes, links and passkeys alike.
+- **CMS users keep their password** with the default resolver: members with any CMS
+  access cannot sign in with only a code, link or passkey (set
+  `ExistingMemberResolver.allow_cms_users: true` to allow it). Passwordless login
+  replaces the password and any second factor (`silverstripe/mfa`), so whoever reads
+  the mailbox gets in.
+- The plaintext code never appears in URLs, storage or logs. Audit events are logged
+  without secrets.
+- **No open redirect**: after login only to a page of this site; addresses with
+  control characters, spaces or backslashes are refused (browsers would read
+  `/<tab>/evil.com` as `//evil.com`).
+- Forms carry CSRF protection; the session ID changes on login (anti-fixation).
 - **Passkeys**: see [Passkey security](#passkey-security) above.
 
-Configurable via `XD\PasswordlessLogin\Service\OtpService` (code length, TTL,
-attempts, cooldown, IP window, session binding).
+### Hosting checklist
+
+- **Serve over HTTPS** with secure cookies (Silverstripe 6 defaults to this).
+- **Set `SS_ALLOWED_HOSTS`** (and `SS_BASE_URL`). It protects every absolute URL the
+  site builds against Host header injection, and the login link needs one of them.
+- **Behind a proxy, load balancer or CDN, set `SS_TRUSTED_PROXY_IPS`.** Otherwise every
+  visitor appears to come from the proxy's IP address, and the per-IP cap (10 requests
+  an hour) stops code requests for everyone.
+- **Schedule `OtpService::purgeStale()`** (see Housekeeping): the token table holds
+  e-mail addresses and IP addresses.
+- **Restrict access to the web server's access logs**: they contain login-link tokens,
+  which stay valid until used or for 15 minutes.
+- **A custom resolver decides about CMS users itself.** If it returns them, they sign in
+  without their password and second factor.
+- **`ScopedSecurity` only chooses which form is shown**; it is not an access control.
+  The passwordless pages stay reachable by URL, so keep people out through the resolver.
+
+Configurable via `XD\PasswordlessLogin\Service\OtpService`: `code_length`,
+`ttl_seconds`, `link_ttl_seconds`, `max_attempts`, `max_failed_attempts`,
+`failed_attempts_window_seconds`, `request_cooldown_seconds`, `ip_max_requests`,
+`ip_window_seconds`, `bind_to_session`, `link_base_url`, `deliver_after_response`.
 
 ## Housekeeping
 

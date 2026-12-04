@@ -18,6 +18,7 @@ de:
     Resend: "Neuen Code senden"
     ResendSent: "Wenn Ihre Adresse bekannt ist, wurde ein neuer Code gesendet. Bitte prüfen Sie Ihre E-Mails."
     ConfirmSignIn: "Anmeldung bestätigen"
+    ConfirmAs: "Sie melden sich an als {email}."
     LinkContinue: "Weiter"
     LinkSent: "Wenn Ihre Adresse bekannt ist, wurde ein Anmeldelink gesendet. Bitte prüfen Sie Ihre E-Mails."
     BadCode: "Dieser Code ist ungültig oder abgelaufen. Bitte versuchen Sie es erneut."

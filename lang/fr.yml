@@ -18,6 +18,7 @@ fr:
     Resend: "Envoyer un nouveau code"
     ResendSent: "Si votre adresse est connue, un nouveau code a été envoyé. Consultez vos e-mails."
     ConfirmSignIn: "Confirmer la connexion"
+    ConfirmAs: "Vous vous connectez en tant que {email}."
     LinkContinue: "Continuer"
     LinkSent: "Si votre adresse est connue, un lien de connexion a été envoyé. Consultez vos e-mails."
     BadCode: "Ce code n'est pas valide ou a expiré. Veuillez réessayer."

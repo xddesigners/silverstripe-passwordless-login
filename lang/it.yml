@@ -18,6 +18,7 @@ it:
     Resend: "Invia un nuovo codice"
     ResendSent: "Se il suo indirizzo è noto, è stato inviato un nuovo codice. Controlli la sua e-mail."
     ConfirmSignIn: "Conferma l'accesso"
+    ConfirmAs: "Sta accedendo come {email}."
     LinkContinue: "Continua"
     LinkSent: "Se il suo indirizzo è noto, è stato inviato un link di accesso. Controlli la sua e-mail."
     BadCode: "Questo codice non è valido o è scaduto. Riprovi."

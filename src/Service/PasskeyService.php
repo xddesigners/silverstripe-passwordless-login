@@ -437,13 +437,10 @@ class PasskeyService
         Cookie::set(self::OFFER_COOKIE, $value, $days, null, null, Director::is_https(), true);
     }
 
+    /** Same rule as the e-mail login: the resolver still allows this member, and Silverstripe allows the login. */
     public function isEligible(Member $member): bool
     {
-        if (!$member->exists() || !$member->Email || !$member->validateCanLogin()->isValid()) {
-            return false;
-        }
-        $resolved = Injector::inst()->get(OtpMemberResolver::class)->memberForEmail(mb_strtolower(trim($member->Email)));
-        return $resolved && (int) $resolved->ID === (int) $member->ID;
+        return OtpService::singleton()->mayLogIn($member);
     }
 
     // ----------------------------------------------------------- internals

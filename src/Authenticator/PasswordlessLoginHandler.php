@@ -478,6 +478,16 @@ class PasswordlessLoginHandler extends RequestHandler
         $fields = FieldList::create(
             HiddenField::create('Confirm', null, '1')
         );
+        // Name the account, so a visitor tricked into opening someone else's link (to sign them into
+        // the wrong account) can see it before confirming.
+        if ($row = $this->pendingLinkToken()) {
+            $fields->unshift(LiteralField::create(
+                'ConfirmAccount',
+                '<p class="passwordless-login__intro">'
+                . Convert::raw2xml(_t(__CLASS__ . '.ConfirmAs', 'You are signing in as {email}.', ['email' => (string) $row->Email]))
+                . '</p>'
+            ));
+        }
         $actions = FieldList::create(
             FormAction::create('doConfirm', _t(__CLASS__ . '.ConfirmSignIn', 'Confirm sign in'))
         );
@@ -492,7 +502,13 @@ class PasswordlessLoginHandler extends RequestHandler
         $row = $this->pendingLinkToken();
         $member = $row ? $row->Member() : null;
 
-        if (!$row || !$member || !$member->exists()) {
+        // Used once (atomically, so parallel confirms cannot both log in) and only for a member who may
+        // still sign in at this moment.
+        if (!$row || !$member || !$member->exists()
+            || !$this->service()->mayLogIn($member)
+            || !$this->service()->consumeOnce($row, true)
+        ) {
+            $request->getSession()->clear(self::S_LINK_ID);
             $this->message(
                 _t(__CLASS__ . '.LinkInvalid', 'This login link is not valid or has expired.'),
                 ValidationResult::TYPE_ERROR
@@ -500,7 +516,6 @@ class PasswordlessLoginHandler extends RequestHandler
             return $this->redirect($this->Link());
         }
 
-        $this->service()->consume($row);
         $request->getSession()->clear(self::S_LINK_ID);
         return $this->completeLogin($member);
     }
@@ -568,11 +583,14 @@ class PasswordlessLoginHandler extends RequestHandler
         $back = (string) $session->get(self::S_BACKURL);
         $session->clear(self::S_BACKURL);
 
-        // Only ever redirect to a local URL (anti open-redirect).
-        if ($back && Director::is_site_url($back)) {
-            return $back;
+        // Only ever to a page of this site (anti open-redirect). Control characters, whitespace and
+        // backslashes are refused: Director::is_site_url() accepts "/<tab>/evil.com", which a browser
+        // reads as "//evil.com". The URL is made absolute, because the passkey sign-in hands it to
+        // JavaScript (location.assign) instead of an HTTP redirect.
+        if ($back !== '' && !preg_match('/[\x00-\x20\x7f\\\\]/', $back) && Director::is_site_url($back)) {
+            return Director::absoluteURL($back);
         }
-        return Security::config()->get('default_login_dest') ?: '/';
+        return Director::absoluteURL((string) (Security::config()->get('default_login_dest') ?: '/'));
     }
 
     // ----------------------------------------------------------------- util

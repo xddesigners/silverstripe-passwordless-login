@@ -41,6 +41,8 @@ class LoginToken extends DataObject
         'ExpiresAt' => 'Datetime',
         'Attempts' => 'Int',
         'ConsumedAt' => 'Datetime',
+        // Set when the token signed someone in (ConsumedAt is also set when a token is replaced or used up).
+        'VerifiedAt' => 'Datetime',
         'IP' => 'Varchar(45)',
         'SessionToken' => 'Varchar(64)',
     ];
