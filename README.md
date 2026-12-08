@@ -369,8 +369,13 @@ Designed against the OWASP Authentication guidance and NIST SP 800-63B:
   e-mail to the member, which shows. Links and passkeys keep working meanwhile. A longer
   window is stricter against guessing but lets an attacker pause someone's code login
   for longer; for high-value accounts also consider `code_length: 8`.
-- **Rate limiting**: a cooldown per address and a cap per IP address (IPv6 counted
-  per /64 network, so one connection cannot use a fresh address for every request).
+- **Rate limiting**: a cooldown per address (`request_cooldown_seconds`, 30 s), a cap
+  per address (`email_max_requests`, 6 codes and links per `email_window_seconds`, an
+  hour) and a cap per IP address (`ip_max_requests`, 10 an hour; IPv6 counted per /64
+  network, so one connection cannot use a fresh address for every request). The cap
+  per address bounds the mail one member can get, however many IP addresses send the
+  requests. A request over a limit gets the same response as any other and sends
+  nothing; an earlier code stays valid.
 - **No account enumeration**: the same responses whether an address exists or not,
   and every path costs the same hash work, both when asking for a code and when
   entering one. Under PHP-FPM the e-mail is sent after the response has gone out
@@ -420,13 +425,14 @@ Designed against the OWASP Authentication guidance and NIST SP 800-63B:
 
 Configurable via `XD\PasswordlessLogin\Service\OtpService`: `code_length`,
 `ttl_seconds`, `link_ttl_seconds`, `max_attempts`, `max_failed_attempts`,
-`failed_attempts_window_seconds`, `request_cooldown_seconds`, `ip_max_requests`,
-`ip_window_seconds`, `bind_to_session`, `link_base_url`, `deliver_after_response`.
+`failed_attempts_window_seconds`, `request_cooldown_seconds`, `email_max_requests`,
+`email_window_seconds`, `ip_max_requests`, `ip_window_seconds`, `bind_to_session`, `link_base_url`, `deliver_after_response`.
 
 ## Housekeeping
 
 `OtpService::purgeStale()` deletes consumed/expired codes — call it from a
-scheduled task.
+scheduled task. Codes younger than the per-address windows (an hour by default) stay,
+because the cap per address and the guessing pause count them.
 
 ## Licence
 

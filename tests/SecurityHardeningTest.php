@@ -10,7 +10,9 @@ use SilverStripe\Control\Session;
 use SilverStripe\Core\Environment;
 use SilverStripe\Core\Injector\Injector;
 use SilverStripe\Dev\SapphireTest;
+use SilverStripe\ORM\FieldType\DBDatetime;
 use SilverStripe\Security\Member;
+use XD\PasswordlessLogin\Model\LoginToken;
 use XD\PasswordlessLogin\Resolver\ExistingMemberResolver;
 use XD\PasswordlessLogin\Service\OtpService;
 use XD\PasswordlessLogin\Support\LoginMessage;
@@ -173,6 +175,68 @@ class SecurityHardeningTest extends SapphireTest
 
         Injector::inst()->get(AllowedHostsMiddleware::class)->setAllowedHosts(['www.example.test']);
         $this->assertTrue($this->service()->isMethodEnabled(LoginMessage::TYPE_LINK), 'SS_ALLOWED_HOSTS vouches for the host');
+    }
+
+    public function testAnAddressGetsAtMostEmailMaxRequestsPerWindow(): void
+    {
+        OtpService::config()->set('email_max_requests', 3);
+        DBDatetime::set_mock_now('2026-01-01 12:00:00');
+        $member = $this->member();
+
+        foreach ([1, 2, 3] as $i) {
+            $this->sendCode($member);
+        }
+        $this->clearEmails();
+        $this->service()->requestCode($member->Email, $this->request());
+        $this->assertNull($this->findEmail($member->Email), 'over the cap: nothing is sent');
+
+        DBDatetime::set_mock_now('2026-01-01 13:00:01');
+        $this->sendCode($member);
+    }
+
+    public function testCodesAndLinksShareTheCapPerAddress(): void
+    {
+        OtpService::config()->set('email_max_requests', 2);
+        OtpService::config()->set('link_base_url', 'https://trusted.example.test');
+        $member = $this->member();
+
+        $this->service()->requestLink($member->Email, $this->request());
+        $this->assertNotNull($this->findEmail($member->Email));
+        $this->sendCode($member);
+
+        $this->clearEmails();
+        $this->service()->requestLink($member->Email, $this->request());
+        $this->service()->requestCode($member->Email, $this->request());
+        $this->assertNull($this->findEmail($member->Email), 'links and codes count together');
+    }
+
+    public function testTheCapPerAddressCanBeTurnedOff(): void
+    {
+        OtpService::config()->set('email_max_requests', 0);
+        $member = $this->member();
+        foreach (range(1, 8) as $i) {
+            $this->sendCode($member);
+        }
+    }
+
+    public function testPurgeKeepsTokensTheCapStillCounts(): void
+    {
+        DBDatetime::set_mock_now('2026-01-01 12:00:00');
+        $member = $this->member();
+        $this->sendCode($member);
+        DBDatetime::set_mock_now('2026-01-01 12:30:00');
+        $this->sendCode($member); // consumes the first code (same browser)
+
+        $this->service()->purgeStale();
+        $this->assertSame(2, LoginToken::get()->filter('Email', strtolower($member->Email))->count(), 'both within the hour');
+
+        DBDatetime::set_mock_now('2026-01-01 13:15:00');
+        $this->service()->purgeStale();
+        $this->assertSame(
+            1,
+            LoginToken::get()->filter('Email', strtolower($member->Email))->count(),
+            'the consumed code from over an hour ago goes; the newer one is younger than the window'
+        );
     }
 
     public function testTheIpLimitCountsIpv6PerNetwork(): void

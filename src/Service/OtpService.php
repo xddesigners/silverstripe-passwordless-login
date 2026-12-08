@@ -30,7 +30,7 @@ use XD\PasswordlessLogin\Support\LoginMessage;
  *  - CSPRNG secrets; stored only as password_hash(); constant-time verification.
  *  - One active code per e-mail and browser session (a new request replaces that
  *    browser's earlier code, not another browser's); one active link per e-mail.
- *  - Short TTL, per-e-mail cooldown, per-IP rate limiting.
+ *  - Short TTL, per-e-mail cooldown and hourly cap, per-IP rate limiting.
  *  - Enumeration-hardened: request*() returns nothing and burns a bcrypt on the
  *    deny path, so an unknown address is not distinguishable by result or timing
  *    (e-mail send latency is the residual signal; rate limiting bounds it).
@@ -69,6 +69,14 @@ class OtpService
      */
     private static int $max_failed_attempts = 20;
     private static int $failed_attempts_window_seconds = 3600;
+
+    /**
+     * Codes and links sent to one address within the window, after which requests for it are ignored until
+     * the window moves on. 0 = off. Bounds the mail to one address from many IP addresses, which the
+     * per-IP limit alone does not.
+     */
+    private static int $email_max_requests = 6;
+    private static int $email_window_seconds = 3600;
 
     /**
      * Base URL for login links, e.g. 'https://www.example.com'. Null = Director.alternate_base_url, else
@@ -355,14 +363,23 @@ class OtpService
         return $done;
     }
 
-    /** Delete consumed/expired tokens. Call from a scheduled cleanup task. */
+    /**
+     * Delete consumed/expired tokens. Call from a scheduled cleanup task. Tokens younger than the
+     * per-address windows stay, because the hourly cap and the guessing pause count them.
+     */
     public function purgeStale(): int
     {
-        $now = DBDatetime::now()->getValue();
-        $stale = LoginToken::get()->filterAny([
-            'ConsumedAt:not' => null,
-            'ExpiresAt:LessThan' => $now,
-        ]);
+        $now = DBDatetime::now();
+        $keep = max(
+            (int) $this->config()->get('email_window_seconds'),
+            (int) $this->config()->get('failed_attempts_window_seconds')
+        );
+        $stale = LoginToken::get()
+            ->filterAny([
+                'ConsumedAt:not' => null,
+                'ExpiresAt:LessThan' => $now->getValue(),
+            ])
+            ->filter('Created:LessThan', date('Y-m-d H:i:s', $now->getTimestamp() - max(0, $keep)));
         $count = 0;
         foreach ($stale as $token) {
             $token->delete();
@@ -398,6 +415,7 @@ class OtpService
         }
         if ($paused
             || !$this->passesEmailCooldown($memberEmail)
+            || !$this->passesEmailRateLimit($memberEmail, (int) $member->ID)
             || !Injector::inst()->get(OtpDeliveryChannel::class)->canDeliver($member)
         ) {
             $this->burnHash();
@@ -481,6 +499,21 @@ class OtpService
             return true;
         }
         return strtotime((string) $recent->Created) <= (DBDatetime::now()->getTimestamp() - $cooldown);
+    }
+
+    /** At most email_max_requests codes and links sent to one address within the (sliding) window. */
+    private function passesEmailRateLimit(string $email, int $memberID): bool
+    {
+        $max = (int) $this->config()->get('email_max_requests');
+        if ($max <= 0) {
+            return true;
+        }
+        $since = date('Y-m-d H:i:s', DBDatetime::now()->getTimestamp() - max(60, (int) $this->config()->get('email_window_seconds')));
+        if (LoginToken::get()->filter(['Email' => $email, 'Created:GreaterThan' => $since])->count() < $max) {
+            return true;
+        }
+        $this->logger()?->warning('passwordless: request limit for this address reached', ['member' => $memberID]);
+        return false;
     }
 
     private function passesIpRateLimit(HTTPRequest $request): bool
