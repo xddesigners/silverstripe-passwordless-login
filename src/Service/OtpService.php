@@ -459,6 +459,11 @@ class OtpService
 
         if ($this->config()->get('deliver_after_response') && function_exists('fastcgi_finish_request') && !Director::is_cli()) {
             register_shutdown_function(function () use ($send): void {
+                // Store the session first. PHP does that at the very end, after the e-mail has gone, while the
+                // browser already asks for the next page: without its session that one starts over.
+                if (session_status() === PHP_SESSION_ACTIVE) {
+                    session_write_close();
+                }
                 fastcgi_finish_request();
                 $send();
             });

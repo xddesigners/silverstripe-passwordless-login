@@ -379,7 +379,8 @@ Designed against the OWASP Authentication guidance and NIST SP 800-63B:
 - **No account enumeration**: the same responses whether an address exists or not,
   and every path costs the same hash work, both when asking for a code and when
   entering one. Under PHP-FPM the e-mail is sent after the response has gone out
-  (`deliver_after_response`), so its sending time does not give it away either.
+  (`deliver_after_response`), so its sending time does not give it away either. The
+  session is stored before that, so the next page always finds it.
 - **Session binding** (default on): a code only works in the browser session that
   asked for it; an intercepted code is useless elsewhere.
 - **Login links** use a selector/verifier token (only the verifier's hash is stored)
